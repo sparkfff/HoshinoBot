@@ -140,7 +140,6 @@ async def do_query(id_list, region=1, try_cnt=1):
 
     team_key = ''.join(str(unit) for unit in sorted(id_list))
     key = team_key + str(region)
-    cache_order = {1: (2, 4, 3), 2: (1, 3, 4), 3: (1, 2, 4), 4: (1, 3, 2)}
 
     async with querylock:
         fallback = load_cached_results(key)
@@ -148,8 +147,9 @@ async def do_query(id_list, region=1, try_cnt=1):
         index = load_cache_index()
         if fallback and now - index.get(key, 0) < 5 * 86400:
             return result2render(fallback)
-        if not fallback:
-            for other in cache_order[region]:
+        # Only an all-region query may fall back to another server's cache.
+        if not fallback and region == 1:
+            for other in (2, 4, 3):
                 fallback = load_cached_results(team_key + str(other))
                 if fallback:
                     break

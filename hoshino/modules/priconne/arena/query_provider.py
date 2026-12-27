@@ -23,7 +23,7 @@ class QueryResults(list):
 
 def _clone_result(value: QueryResults) -> QueryResults:
     # Host character objects can contain image/network handles; only immutable IDs are shared.
-    rows = [{key: list(item) if key == "atk" else copy.deepcopy(item) for key, item in row.items()}
+    rows = [{key: [copy.copy(c) for c in item] if key == "atk" else copy.deepcopy(item) for key, item in row.items()}
             for row in value]
     return QueryResults(rows, value.notices)
 
@@ -49,8 +49,11 @@ def time_text(row: dict) -> tuple[str, str]:
 
 def select_results(rows: Sequence[dict], limit: int) -> list[dict]:
     """Bound PJJC combinatorics and preserve a few actual model rows on degradation."""
+    if limit <= 0:
+        return []
     selected = list(range(min(limit, len(rows))))
-    model_indices = [i for i, row in enumerate(rows) if row.get("model_generated")]
+    model_indices = [i for i, row in enumerate(rows) if row.get("model_generated")
+                     and not (row.get("simulation") and not row["simulation"]["wins"])]
     missing = min(3, limit, len(model_indices)) - sum(rows[i].get("model_generated", False) for i in selected)
     additions = [i for i in model_indices if i not in selected]
     for index in additions[:max(0, missing)]:
@@ -58,7 +61,38 @@ def select_results(rows: Sequence[dict], limit: int) -> list[dict]:
         if replacements:
             selected.remove(replacements[-1])
             selected.append(index)
+    if limit > 1 and all(rows[i].get("model_generated") for i in selected):
+        first_db = next((i for i, row in enumerate(rows) if not row.get("model_generated")), None)
+        if first_db is not None:
+            selected[-1] = first_db
     return [rows[i] for i in sorted(selected)]
+
+
+def _model_order(row: dict) -> tuple[float, float]:
+    critic_score = row.get("critic_score")
+    return (float(critic_score) if critic_score is not None else -math.inf,
+            float(row.get("generation_score", -math.inf)))
+
+
+def _merge_results(database: Sequence[dict], models: QueryResults) -> QueryResults:
+    """Combine current PCRDFans rows with independently cached model predictions."""
+    database_rows = [dict(row, atk=list(row["atk"])) for row in database]
+
+    def order(row: dict) -> tuple:
+        simulation = row.get("simulation")
+        if simulation:
+            if simulation["wins"]:
+                return (3, simulation["wins"] / simulation["runs"], -simulation["seconds"])
+            return (0, 0, 0)
+        if row.get("team_type") != "model":
+            return (2, float(row.get("val", 0)), 0)
+        return (1, *_model_order(row))
+
+    ordered = sorted(database_rows + list(models), key=order, reverse=True)
+    # Legacy PJJC treats val<-50 as a missing-team sentinel, NOT a model likelihood.
+    for index, row in enumerate(ordered):
+        row["val"] = 1.0 - index / max(1, len(ordered))
+    return QueryResults(ordered, models.notices)
 
 
 class ArenaModelProvider:
@@ -78,7 +112,11 @@ class ArenaModelProvider:
         return _clone_result(record[1])
 
     def _cache_result(self, key: tuple, value: QueryResults) -> None:
-        self._cache[key] = (time.monotonic(), _clone_result(value))
+        # Retry failed simulations after at most 15 seconds.
+        stamp = time.monotonic()
+        if any(row.get("simulation_error") for row in value):
+            stamp -= max(0, self.settings.cache_seconds - 15)
+        self._cache[key] = (stamp, _clone_result(value))
         self._cache.move_to_end(key)
         while len(self._cache) > 128:
             self._cache.popitem(last=False)
@@ -94,13 +132,15 @@ class ArenaModelProvider:
             return QueryResults(database, ["残缺或未知防守仅返回原查询结果，未生成或模拟。"])
         key = (tuple(sorted(defense)), int(region))
         cached = self._get_cached(key)
+        if cached is not None:
+            return _merge_results(database, cached)
         if only_use_cache:
-            return cached if cached is not None else QueryResults(database)
+            return QueryResults(database)
         async with self._gate:
             # Single-flight repeated screenshots; do not repeat the same battles on PJJC fallback.
             cached = self._get_cached(key)
             if cached is not None:
-                return cached
+                return _merge_results(database, cached)
             notices: list[str] = []
             full_defense = tuple(sorted(unit * 100 + 1 for unit in defense))
             try:
@@ -110,9 +150,6 @@ class ArenaModelProvider:
                 logger.exception("Arena ONNX generation unavailable; original query is preserved")
                 return QueryResults(database, ["模型暂不可用：请检查ONNX依赖及模型包；已保留原查询结果。"])
 
-            # Database stars/equipment need not match the model's fixed maximum progression.
-            # Preserve those records separately; NEVER attach full-progression results to them.
-            database_rows = [dict(row, atk=list(row["atk"])) for row in database]
             records: OrderedDict[tuple[int, ...], dict] = OrderedDict()
             model_keys = []
             rejected = 0
@@ -141,13 +178,8 @@ class ArenaModelProvider:
             if not model_keys:
                 return QueryResults(database, notices + ["模型未生成可用队伍，已保留原查询结果。"])
 
-            def model_order(row: dict) -> tuple[float, float]:
-                critic_score = row.get("critic_score")
-                return (float(critic_score) if critic_score is not None else -math.inf,
-                        float(row.get("generation_score", -math.inf)))
-
             if self.settings.simulate:
-                selected = sorted(records, key=lambda team: model_order(records[team]),
+                selected = sorted(records, key=lambda team: _model_order(records[team]),
                                   reverse=True)[:self.settings.simulate_count]
                 known_errors = {(tuple(pair["attack"]), tuple(pair["defense"]))
                                 for pair in model.manifest.get("excluded_matchups", [])}
@@ -179,26 +211,9 @@ class ArenaModelProvider:
             if len(model_keys) < self.settings.candidate_count:
                 notices.append(f"模型实际生成{len(model_keys)}支不同合法队伍，未使用随机队补足。")
 
-            def order(row: dict) -> tuple:
-                simulation = row.get("simulation")
-                if simulation:
-                    if simulation["wins"]:
-                        return (3, simulation["wins"] / simulation["runs"], -simulation["seconds"])
-                    return (0, 0, 0)
-                if row.get("team_type") != "model":
-                    return (2, float(row.get("val", 0)), 0)
-                return (1, *model_order(row))
-
-            ordered = sorted(database_rows + list(records.values()), key=order, reverse=True)
-            # Legacy PJJC treats val<-50 as a missing-team sentinel, NOT a model likelihood.
-            for index, row in enumerate(ordered):
-                row["val"] = 1.0 - index / max(1, len(ordered))
-            value = QueryResults(ordered, notices)
-            # Failed service calls have a short backoff rather than a 15-minute stale result.
+            value = QueryResults(list(records.values()), notices)
             self._cache_result(key, value)
-            if any(row.get("simulation_error") for row in ordered):
-                self._cache[key] = (time.monotonic() - max(0, self.settings.cache_seconds - 15), _clone_result(value))
-            return value
+            return _merge_results(database, value)
 
 
 _provider: ArenaModelProvider | None = None

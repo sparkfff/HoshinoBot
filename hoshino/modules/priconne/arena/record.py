@@ -13,12 +13,12 @@ from PIL import Image
 from hoshino import R
 
 
-def load_best_attacks():
-    """Rank the frequently used B-server attacks from validated cached results."""
+def load_best_attacks(region=1):
+    """Rank frequent attacks from validated results for the requested server."""
     from .arena import load_cache_index, load_cached_results
     attacks = Counter()
     for key in load_cache_index():
-        if key[-1] not in '12':
+        if region != 1 and int(key[-1]) != region:
             continue
         for row in load_cached_results(key):
             team = tuple(sorted((unit['id'] // 100) * 100 + unit['star'] * 10

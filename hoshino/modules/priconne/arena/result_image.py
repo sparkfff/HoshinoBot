@@ -127,16 +127,21 @@ async def render_result_card(
     image = Image.new("RGB", (width, footer_y + FOOTER_HEIGHT), "white")
     draw = ImageDraw.Draw(image)
 
-    icons: dict[int, Image.Image | None] = {}
+    icons: dict[tuple, Image.Image | None] = {}
 
     async def draw_team(team: Sequence, x: int, y: int) -> None:
         for index, character in enumerate(team):
             left = x + index * (ICON_SIZE + ICON_GAP)
-            key = id(character)
+            uid = getattr(character, "id", None)
+            key = (uid, getattr(character, "star", 0), getattr(character, "equip", 0)) \
+                if uid is not None else (id(character),)
             if key not in icons:
                 icons[key] = await _portrait(character, ICON_SIZE)
             if (icon := icons[key]) is not None:
                 image.paste(icon, (left, y), icon)
+            elif uid is not None and uid != 1000:
+                # Let the caller send readable teams instead of rows of question marks.
+                raise OSError(f"角色 {uid} 头像或绘图素材不可用")
             else:
                 draw.rectangle((left, y, left + ICON_SIZE - 1, y + ICON_SIZE - 1), fill="#DCDCDC")
                 _text_center_y(draw, "?", left + 25, y, ICON_SIZE, small_font)

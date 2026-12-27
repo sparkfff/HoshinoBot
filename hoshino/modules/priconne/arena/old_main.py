@@ -484,7 +484,7 @@ async def _QueryArenaImageAsync(image_url: str, region: int, bot: HoshinoBot, ev
         await bot.finish(ev, '请发送含 2 至 3 队防守阵容的对战履历详情截图')
 
     boxDict = teams
-    best_atk_records = await asyncio.to_thread(load_best_attacks)
+    best_atk_records = await asyncio.to_thread(load_best_attacks, region)
     team_has_result = 0
     all_query_records = [[] for _ in range(len(boxDict))]
     '''
@@ -526,44 +526,41 @@ async def _QueryArenaImageAsync(image_url: str, region: int, bot: HoshinoBot, ev
     await generateCollisionFreeTeam(bot, ev, all_query_records, team_has_result, region, boxDict, best_atk_records)  # 最多允许补两队
 
 
+def _frequency_row(record):
+    return {"atk": [chara.fromid(uid // 100, uid % 100 // 10) for uid in record],
+            "team_type": "frequency"}
+
+
 def recommend1Team(already_used_units, best_atk_records):
-    '''
-    already_used_units: [1110,1008,1011,1026,1089] 不可使用的角色id（四位）
-    return : render | "placeholder"
-    '''
-    for record_6 in best_atk_records:  # [111451,101261,110351,103461,103261]
-        record_4 = [x // 100 for x in record_6]  # [1114,1012,1103,1034,1032]
-        team_mix = already_used_units + record_4
-        if len(team_mix) == len(set(team_mix)):  # 推荐配队成功
-            return {"atk": [chara.fromid(uid_6 // 100, uid_6 % 100 // 10) for uid_6 in record_6], "team_type": "frequency"}
+    used = set(already_used_units)
+    for record in best_atk_records:
+        if all(uid // 100 not in used for uid in record):
+            return _frequency_row(record)
     return "placeholder"
 
 
 def recommend2Teams(already_used_units, best_atk_records):
-    '''
-    return : render, render 或 "placeholder", "placeholder"
-    '''
+    """Minimize the sum of the original ranks, breaking ties by the first rank."""
+    used = set(already_used_units)
+    candidates = []
+    for rank, record in enumerate(best_atk_records):
+        units = {uid // 100 for uid in record}
+        if used.isdisjoint(units):
+            candidates.append((rank, units))
 
-    try_combinations = []  # [查询1解序号, 查询2解序号, 优先级]
-    for record_1_index in range(len(best_atk_records) - 1):
-        for record_2_index in range(record_1_index + 1, len(best_atk_records)):
-            try_combinations.append([record_1_index, record_2_index, record_1_index + record_2_index])
-    try_combinations = list(sorted(try_combinations, key=lambda x: x[-1]))
-    for try_combination in try_combinations:
-        record_6_1_index = try_combination[0]  # [111451,101261,110351,103461,103261]
-        record_6_1 = best_atk_records[record_6_1_index]
-        record_4_1 = [x // 100 for x in record_6_1]
-
-        record_6_2_index = try_combination[1]
-        record_6_2 = best_atk_records[record_6_2_index]
-        record_4_2 = [x // 100 for x in record_6_2]
-
-        team_mix = already_used_units + record_4_1 + record_4_2
-        if len(team_mix) == len(set(team_mix)):  # 推荐配队成功
-            # print(f'\n\n成功配队{already_used_units}\n{record_4_1}\n{record_4_2}')  # test
-            return {"atk": [chara.fromid(uid_6 // 100, uid_6 % 100 // 10) for uid_6 in record_6_2], "team_type": "frequency"}, {"atk": [chara.fromid(uid_6 // 100, uid_6 % 100 // 10) for uid_6 in record_6_1], "team_type": "frequency"}
-
-    return "placeholder", "placeholder"
+    best = None
+    for pos, (i, first) in enumerate(candidates):
+        for following in range(pos + 1, len(candidates)):
+            j, second = candidates[following]
+            if best is not None and i + j >= best[0]:
+                break
+            if first.isdisjoint(second):
+                best = (i + j, i, j)
+                break
+    if best is None:
+        return "placeholder", "placeholder"
+    _, i, j = best
+    return _frequency_row(best_atk_records[j]), _frequency_row(best_atk_records[i])
 
 
 async def generateCollisionFreeTeam(bot: HoshinoBot, ev: CQEvent, all_query_records, team_has_result, region, boxDict, best_atk_records):
@@ -585,6 +582,7 @@ async def generateCollisionFreeTeam(bot: HoshinoBot, ev: CQEvent, all_query_reco
     outp_render = []
     collision_free_match_cnt_2 = 0  # 处理三队查询只能两队无冲的情况
     outp_render_2 = []
+    max_three_team_results = 6
 
     if len(all_query_records) == 2:
         try_combinations = []  # [查询1解序号, 查询2解序号, 优先级]
@@ -673,8 +671,10 @@ async def generateCollisionFreeTeam(bot: HoshinoBot, ev: CQEvent, all_query_reco
             elif val < -50:  # 已有2队，要补1队 # 此时已有两队无冲
                 team_recommend = recommend1Team(team_mix, best_atk_records)
                 if team_recommend == "placeholder":
-                    collision_free_match_cnt_2 += 1
-                    outp_render_2 += [record_1[-1], record_2[-1], record_3[-1], []]
+                    # Bound partial cards too, but keep looking for complete matches.
+                    if collision_free_match_cnt_2 < max_three_team_results:
+                        collision_free_match_cnt_2 += 1
+                        outp_render_2 += [record_1[-1], record_2[-1], record_3[-1], []]
                 else:
                     if team_1 == []:
                         record_1[-1] = team_recommend
@@ -690,7 +690,7 @@ async def generateCollisionFreeTeam(bot: HoshinoBot, ev: CQEvent, all_query_reco
                 collision_free_match_cnt += 1
                 outp_render += [record_1[-1], record_2[-1], record_3[-1], []]
                 # print(f'当前无冲配队数={collision_free_match_cnt} len(outp_render)={len(outp_render)}')  # test
-                if collision_free_match_cnt >= 6:
+                if collision_free_match_cnt >= max_three_team_results:
                     break
 
     if collision_free_match_cnt:
@@ -728,7 +728,7 @@ async def _QueryArenaTextAsync(text: str, region: int, bot: HoshinoBot, ev: CQEv
     defen = re.sub(r'[?？，,_]', '', text)
     defen, unknown = chara.roster.parse_team(defen)
     if unknown:
-        _, name, score = chara.guess_id(unknown)
+        _, name, score = await asyncio.to_thread(chara.guess_id, unknown)
         if score < 70 and not defen:
             return  # 忽略无关对话
         unknown = filt_message(unknown)
@@ -783,10 +783,21 @@ async def format_results(rows, defense_teams):
             return str(MessageSegment.image(pic2b64(image)))
     except (OSError, ValueError, UnicodeError) as exc:
         sv.logger.warning('竞技场结果绘图失败，改用文字：%s', exc)
-        return '图片资源不可用，以下为文字结果：\n' + '\n'.join(
-            ' '.join(c.name for c in row['atk']) + ' ' + result_text(row)
-            if isinstance(row, dict) else '未知阵容' if row == 'placeholder' else ''
-            for row in rows)
+        def name(uid):
+            label = chara.fromid(uid).name
+            return str(uid) if uid != 1000 and label == chara.fromid(1000).name else label
+
+        lines = ['图片资源不可用，以下为文字结果：']
+        if len(defense_teams) > 1:
+            for i, defense in enumerate(defense_teams, 1):
+                lines.append(f'防守方 {i}：' + ' '.join(map(name, defense)))
+        for row in rows:
+            if isinstance(row, dict):
+                team = ' '.join(name(c.id) for c in row['atk'])
+                lines.append(f'{team} {result_text(row, name)}')
+            else:
+                lines.append('未知阵容' if row == 'placeholder' else '')
+        return '\n'.join(lines)
 
 
 @sucmd('竞技场更新卡池', force_private=False)
