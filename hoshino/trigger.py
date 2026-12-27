@@ -27,20 +27,26 @@ class PrefixTrigger(BaseTrigger):
     def __init__(self):
         super().__init__()
         self.trie = pygtrie.CharTrie()
+        self._initials = set()
 
     def add(self, prefix: str, sf: "ServiceFunc"):
         prefix_cht = zhconv.convert(prefix, "zh-hant")
         for key in dict.fromkeys((prefix, prefix_cht)):
+            self._initials.add(key[:1])
             handlers = self.trie.setdefault(key, [])
             if not any(handler is sf for handler in handlers):
                 handlers.append(sf)
         hoshino.logger.debug(f"Succeed to add prefix trigger `{prefix}`")
 
     def find_handler(self, event: CQEvent) -> Iterable["ServiceFunc"]:
+        if not event.message:
+            return
         first_msg_seg = event.message[0]
         if first_msg_seg.type != "text":
             return
         first_text = first_msg_seg.data["text"].lstrip()
+        if first_text[:1] not in self._initials and '' not in self._initials:
+            return
         item = self.trie.longest_prefix(first_text)
         if not item:
             return
@@ -63,21 +69,27 @@ class SuffixTrigger(BaseTrigger):
     def __init__(self):
         super().__init__()
         self.trie = pygtrie.CharTrie()
+        self._endings = set()
 
     def add(self, suffix: str, sf: "ServiceFunc"):
         suffix_r = suffix[::-1]
         suffix_r_cht = zhconv.convert(suffix, "zh-hant")[::-1]
         for key in dict.fromkeys((suffix_r, suffix_r_cht)):
+            self._endings.add(key[:1])
             handlers = self.trie.setdefault(key, [])
             if not any(handler is sf for handler in handlers):
                 handlers.append(sf)
         hoshino.logger.debug(f"Succeed to add suffix trigger `{suffix}`")
 
     def find_handler(self, event: CQEvent) -> Iterable["ServiceFunc"]:
+        if not event.message:
+            return
         last_msg_seg = event.message[-1]
         if last_msg_seg.type != "text":
             return
         last_text = last_msg_seg.data["text"].rstrip()
+        if last_text[-1:] not in self._endings and '' not in self._endings:
+            return
         item = self.trie.longest_prefix(last_text[::-1])
         if not item:
             return
@@ -146,6 +158,9 @@ class _PlainTextExtractor(BaseTrigger):
 
 class _TextNormalizer(_PlainTextExtractor):
     def find_handler(self, event: CQEvent):
+        # Plugins can register handlers or add a custom text consumer after startup.
+        if not rex.allrex and not keyword.allkw and chain == _builtin_chain:
+            return []
         super().find_handler(event)
         event.norm_text = util.normalize_str(event.plain_text)
         return []
@@ -156,10 +171,11 @@ suffix = SuffixTrigger()
 keyword = KeywordTrigger()
 rex = RexTrigger()
 
-chain: List[BaseTrigger] = [
+_builtin_chain = [
     prefix,
     suffix,
     _TextNormalizer(),
     rex,
     keyword,
 ]
+chain: List[BaseTrigger] = _builtin_chain.copy()

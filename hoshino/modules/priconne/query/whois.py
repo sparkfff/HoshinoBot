@@ -1,3 +1,5 @@
+import asyncio
+
 from hoshino.typing import CQEvent
 from hoshino.util import FreqLimiter, filt_message
 
@@ -16,7 +18,7 @@ async def whois(bot, ev: CQEvent):
     confi = 100
     guess = False
     if id_ == chara.UNKNOWN:
-        id_, guess_name, confi = chara.guess_id(name)
+        id_, guess_name, confi = await asyncio.to_thread(chara.guess_id, name)
         guess = True
     c = chara.fromid(id_)
 
