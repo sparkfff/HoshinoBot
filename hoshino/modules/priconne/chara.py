@@ -5,10 +5,11 @@ import os
 import tempfile
 import threading
 import time
+from functools import cached_property, lru_cache
 from io import BytesIO
 
 import pygtrie
-from fuzzywuzzy import process
+from fuzzywuzzy import fuzz, utils as fuzzy_utils
 from PIL import Image
 
 import hoshino
@@ -21,6 +22,7 @@ logger = log.new_logger('chara', hoshino.config.DEBUG)
 UNKNOWN = 1000
 
 _render_assets = {}
+_pending_icons = {}
 
 
 def parse_data_source(source):
@@ -59,14 +61,32 @@ def parse_data_source(source):
 def _get_render_asset(name):
     """仅在第三方插件需要绘制星级/专武时加载素材。"""
     if name not in _render_assets:
-        _render_assets[name] = R.img(f'priconne/gadget/{name}.png').open()
+        asset = R.img(f'priconne/gadget/{name}.png').open()
+        asset.load()
+        _render_assets[name] = asset
     return _render_assets[name]
+
+
+@lru_cache(maxsize=32)
+def _sized_render_asset(name, size):
+    return _get_render_asset(name).resize((size, size), Image.Resampling.LANCZOS)
+
+
+def _fuzzy_key(name):
+    # Match extractOne's custom processor followed by WRatio preprocessing.
+    return fuzzy_utils.full_process(util.normalize_str(name), force_ascii=True)
+
+
+class _RosterTrie(pygtrie.CharTrie):
+    @cached_property
+    def fuzzy_choices(self):
+        # A roster reload replaces the trie and its cache together. Keep trie order for ties.
+        return tuple((name, idx, _fuzzy_key(name)) for name, idx in self.iteritems())
 
 
 class Roster:
 
     def __init__(self):
-        self._roster = pygtrie.CharTrie()
         self.update()
 
     def update(self):
@@ -78,7 +98,7 @@ class Roster:
 
     @staticmethod
     def prepare(values):
-        trie = pygtrie.CharTrie()
+        trie = _RosterTrie()
         result = {'success': 0, 'duplicate': 0}
         for idx, names in values['CHARA_NAME'].items():
             for n in names:
@@ -97,13 +117,25 @@ class Roster:
         self._roster = trie
 
     def get_id(self, name):
-        name = util.normalize_str(name)
-        return self._roster[name] if name in self._roster else UNKNOWN
+        return self._roster.get(util.normalize_str(name), UNKNOWN)
 
     def guess_id(self, name):
         """@return: id, name, score"""
-        name, score = process.extractOne(name, self._roster.keys(), processor=util.normalize_str)
-        return self._roster[name], name, score
+        query = _fuzzy_key(name)
+        chars = set(query)
+        choices = self._roster.fuzzy_choices
+        best_name, best_id, _ = choices[0]
+        best_score = 0
+        for alias, idx, key in choices:
+            # No common character (including spaces) means every WRatio term is zero.
+            if chars.isdisjoint(key):
+                continue
+            score = fuzz.WRatio(query, key, full_process=False)
+            if score > best_score:
+                best_name, best_id, best_score = alias, idx, score
+                if score == 100:
+                    break
+        return best_id, best_name, best_score
 
     def parse_team(self, namestr):
         """@return: List[ids], unknown_namestr"""
@@ -198,6 +230,17 @@ async def download_chara_icon(id_, star):
             rsp.raw_response.close()
 
 
+async def _fetch_missing_icons(id_):
+    # Concurrent lookups share the three downloads, even if one waiter is cancelled.
+    key = (asyncio.get_running_loop(), hoshino.config.RES_DIR, id_)
+    pending = _pending_icons.get(key)
+    if pending is None:
+        pending = asyncio.gather(*(download_chara_icon(id_, star) for star in (6, 3, 1)))
+        _pending_icons[key] = pending
+        pending.add_done_callback(lambda _: _pending_icons.pop(key, None))
+    await asyncio.shield(pending)
+
+
 class Chara:
 
     def __init__(self, id_, star=0, equip=0):
@@ -232,35 +275,32 @@ class Chara:
             res = R.img(f'priconne/unit/icon_unit_{UNKNOWN}31.png')
         return res
 
+    def _local_icon(self, star):
+        for variant in dict.fromkeys((star, 3, 1)):
+            res = R.img(f'priconne/unit/icon_unit_{self.id}{variant}1.png')
+            if res.exist:
+                return res
+        return None
+
     async def get_icon(self, star=0) -> R.ResImg:
         star = star or self.star
         star = 1 if 1 <= star < 3 else 3 if 3 <= star < 6 else 6
-        res = R.img(f'priconne/unit/icon_unit_{self.id}{star}1.png')
-        if not res.exist:
-            res = R.img(f'priconne/unit/icon_unit_{self.id}31.png')
-        if not res.exist:
-            res = R.img(f'priconne/unit/icon_unit_{self.id}11.png')
-        if not res.exist:
-            await asyncio.gather(
-                download_chara_icon(self.id, 6),
-                download_chara_icon(self.id, 3),
-                download_chara_icon(self.id, 1),
-            )
-            res = R.img(f'priconne/unit/icon_unit_{self.id}{star}1.png')
-        if not res.exist:
-            res = R.img(f'priconne/unit/icon_unit_{self.id}31.png')
-        if not res.exist:
-            res = R.img(f'priconne/unit/icon_unit_{self.id}11.png')
-        if not res.exist:
-            res = R.img(f'priconne/unit/icon_unit_{UNKNOWN}31.png')
-        return res
+        res = self._local_icon(star)
+        if res is not None:
+            return res
+        await _fetch_missing_icons(self.id)
+        return self._local_icon(star) or R.img(f'priconne/unit/icon_unit_{UNKNOWN}31.png')
 
     async def get_icon_cqcode(self, star=0):
         return (await self.get_icon(star)).cqcode
 
     async def render_icon(self, size, star_slot_verbose=True) -> Image:
         icon = await self.get_icon()
-        pic = icon.open().convert('RGBA').resize((size, size), Image.Resampling.LANCZOS)
+        return await asyncio.to_thread(self._render_icon, icon, size, star_slot_verbose)
+
+    def _render_icon(self, icon, size, star_slot_verbose):
+        with icon.open() as image:
+            pic = image.convert('RGBA').resize((size, size), Image.Resampling.LANCZOS)
 
         l = size // 6
         star_lap = round(l * 0.15)
@@ -270,20 +310,18 @@ class Chara:
             for i in range(5 if star_slot_verbose else min(self.star, 5)):
                 a = i*(l-star_lap) + margin_x
                 b = size - l - margin_y
-                s = _get_render_asset('star' if self.star > i else 'star_disabled')
-                s = s.resize((l, l), Image.Resampling.LANCZOS)
+                s = _sized_render_asset('star' if self.star > i else 'star_disabled', l)
                 pic.paste(s, (a, b, a+l, b+l), s)
             if 6 == self.star:
                 a = 5*(l-star_lap) + margin_x
                 b = size - l - margin_y
-                s = _get_render_asset('star_pink')
-                s = s.resize((l, l), Image.Resampling.LANCZOS)
+                s = _sized_render_asset('star_pink', l)
                 pic.paste(s, (a, b, a+l, b+l), s)
         if self.equip:
             l = round(l * 1.5)
             a = margin_x
             b = margin_x
-            s = _get_render_asset('equip').resize((l, l), Image.Resampling.LANCZOS)
+            s = _sized_render_asset('equip', l)
             pic.paste(s, (a, b, a+l, b+l), s)
         return pic
 

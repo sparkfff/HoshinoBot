@@ -118,7 +118,9 @@ async def difference_value(image_lists):
 
 
 async def get_hash_arr(image):
-    return np.array(await difference_value(await cut_image(image)))
+    grey = image.resize((17, 16), Image.Resampling.LANCZOS).convert('L')
+    pixels = np.asarray(grey)
+    return (pixels[:, :-1] > pixels[:, 1:]).astype(np.uint8)
 
 
 async def calc_distance_arr(arr1, arr2):
@@ -129,15 +131,33 @@ async def calc_distance_img(image1, image2):
     return await calc_distance_arr(await get_hash_arr(image1), await get_hash_arr(image2))
 
 
+class _IconIndex(dict):
+    """Keep UID lookups as views of a single matrix in library order."""
+
+    def __init__(self, uids, hashes):
+        super().__init__(zip(uids, hashes))
+        self.uids = uids
+        self.hashes = hashes
+
+    def closest(self, query):
+        # A 16x16 hash can differ in all 256 positions. argmin keeps the first tie.
+        distances = np.sum(self.hashes != query, axis=(1, 2), dtype=np.uint16)
+        index = distances.argmin()
+        return int(self.uids[index]), int(distances[index])
+
+
 async def process_data():
     global data, data_processed, _data_loaded
     if not _data_loaded:
         if not data:
             data = load_icon_data()
         _data_loaded = True
-    data_processed = {}
-    for uid in data:
-        data_processed[uid] = await get_hash_arr(Image.fromarray(data[uid][25:96, 8:97, :]))
+    uids = tuple(data)
+    hashes = np.empty((len(uids), 16, 16), dtype=np.uint8)
+    for i, uid in enumerate(uids):
+        crop = np.ascontiguousarray(data[uid][25:96, 8:97, :])
+        hashes[i] = await get_hash_arr(Image.fromarray(crop))
+    data_processed = _IconIndex(uids, hashes)
 
 
 async def cutting(img, mode):
@@ -150,36 +170,24 @@ async def cutting(img, mode):
     im_grey = im_grey.point(lambda x: 255 if x > 210 else 0)  # 没有用自带的二值化。考虑修改，使用更合适的函数。
     thresh = np.array(im_grey)
 
-    # cv2.findContours. opencv3版本会返回3个值，opencv2和4只返回后两个值
-    #img2, contours, hier = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-    contours, hier = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)  # 获取轮廓
-    img2 = thresh
-
-    lis = []
-    icon = []  # 每个元素为：[边长，[矩阵左上点坐标，矩阵宽高]]
-    # icon_area = {}  # key为边长 value为个数
-    for i in range(len(contours)):
-        area = cv2.contourArea(contours[i])  # 计算contour包围的像素点个数
-        lis.append(area)
-        if area > 500:
-            if mode == 2:
-                x, y, w, h = cv2.boundingRect(contours[i])  # 获取contour的aabb包围盒
-                if w / h > 0.95 and w / h < 1.05:  # 近似正方形
-                    are = (w + h) // 2
-                    areaRatio = are * are / totArea * 100  # 获取该范围占整个输入图像的占比
-                    # print(f"{areaRatio:2f}%")
-                    if areaRatio >= 0.5:  # 过滤占比小于0.5%的正方形（可能为文字）
-                        icon.append([are, [x, y, w, h]])
-                        # icon_area[are] = icon_area.setdefault(are, 0) + 1
-    # print()
+    # Only areas and bounding boxes are needed, not individual points on straight edges.
+    contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if mode == 1:
-        i = lis.index(max(lis))
-        x, y, w, h = cv2.boundingRect(contours[i])
-        #cv2.rectangle(img2, (x, y), (x + w, y + h), (153, 153, 0), 5)
-        img3 = img2[y + 2:y + h - 2, x + 2:x + w - 2]
-        img4 = Image.fromarray(img3)
-        return img4, [x, y, w, h]
+        largest = max(contours, key=cv2.contourArea)
+        x, y, w, h = cv2.boundingRect(largest)
+        img3 = thresh[y + 2:y + h - 2, x + 2:x + w - 2]
+        return Image.fromarray(img3), [x, y, w, h]
+
+    icon = []  # 每个元素为：[边长，[矩阵左上点坐标，矩阵宽高]]
     if mode == 2:
+        for contour in contours:
+            if cv2.contourArea(contour) <= 500:
+                continue
+            x, y, w, h = cv2.boundingRect(contour)
+            if 0.95 < w / h < 1.05:  # 近似正方形
+                are = (w + h) // 2
+                if are * are / totArea * 100 >= 0.5:  # 过滤占比小于0.5%的正方形
+                    icon.append([are, [x, y, w, h]])
         if len(icon) == 0:
             return [], []
 
@@ -224,10 +232,7 @@ async def cut(img, border):
     :return 裁剪后图像 PIL.Image
     '''
     x, y, w, h = border
-    img = np.array(img)
-    img = img[y + 2:y + h - 2, x + 2:x + w - 2]
-    img = Image.fromarray(img)
-    return img
+    return img.crop((x + 2, y + 2, x + w - 2, y + h - 2))
 
 
 @_in_worker
@@ -345,8 +350,11 @@ async def getPos(img: Image):
                     return [], ''
 
                 def outp_b64(outp_img):
+                    # Opaque previews need only three channels. Keep real transparency.
+                    if outp_img.getchannel('A').getextrema() == (255, 255):
+                        outp_img = outp_img.convert('RGB')
                     buf = BytesIO()
-                    outp_img.save(buf, format='PNG')
+                    outp_img.save(buf, format='PNG', compress_level=4)
                     base64_str = f'base64://{base64.b64encode(buf.getvalue()).decode()}'
                     return f'[CQ:image,file={base64_str}]'
 
@@ -360,6 +368,8 @@ async def getPos(img: Image):
         try:
             im_grey, border = await cutting(im_grey, 1)  # 获取图片中最大的长方形区域
         except:
+            return [], ""
+        if border[2] <= 4 or border[3] <= 4:
             return [], ""
         if cnt == 1 or bo:  # 如果是第一次裁剪，或者识别不到正方形区域，反色
             im_grey = im_grey.point(lambda x: 0 if x > 128 else 255)
@@ -377,28 +387,17 @@ async def getPos(img: Image):
 
 @_in_worker
 async def getUnit(img2):
-    img2 = img2.convert("RGB").resize((128, 128), Image.Resampling.LANCZOS)
-    img3 = np.array(img2)
-    img4 = img3[25:96, 8:97, :]
-    img4 = Image.fromarray(img4)
-    dic = {}
-    global data_processed
-    if data_processed == None:
+    if data_processed is None:
         await process_data()
 
     if not data_processed:
         return 0, 0, 'Unknown', -1
 
-    img4_arr = await get_hash_arr(img4)
-    for uid in data_processed:
-        dic[uid] = await calc_distance_arr(data_processed[uid], img4_arr)
-
-    lis = list(sorted(dic.items(), key=lambda x: abs(x[1])))
-
-    similarity = int(lis[0][1])
+    img2 = img2.convert("RGB").resize((128, 128), Image.Resampling.LANCZOS)
+    query = await get_hash_arr(img2.crop((8, 25, 97, 96)))
+    uid_6, similarity = data_processed.closest(query)
     if similarity > 90:  # 没一个相似的
         return 0, 0, "Unknown", 100 - similarity
-    uid_6 = int(lis[0][0])
     uid = uid_6 // 100
     try:
         return uid_6, uid, chara.fromid(uid).name, 100 - similarity
